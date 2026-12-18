@@ -5,8 +5,8 @@ mapped through a vocabulary built from the training split (capped at 8192
 including ``<pad>`` and ``<unk>``), and used as one sequence/block.
 
 Run with:
-    py -m blessformer.train
-    py -m blessformer.train --max-steps 5 --eval-every 0 --out-dir data/checkpoints/smoke
+    py -m training.train
+    py -m training.train --max-steps 5 --eval-every 0 --out-dir data/checkpoints/smoke
 """
 
 from __future__ import annotations
@@ -25,7 +25,9 @@ from typing import Dict, List, Optional, Tuple
 import torch
 from torch.utils.data import DataLoader
 
-from .config import TransformerConfig
+from blessformer.config import TransformerConfig
+from blessformer.model import Transformer
+
 from .dataset import (
     GameDataset,
     build_game_ids,
@@ -33,7 +35,6 @@ from .dataset import (
     read_lines,
     split_lines,
 )
-from .model import Transformer
 from .tokenizer import SpaceTokenizer
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
