@@ -195,10 +195,11 @@ def test_training_cli_tiny() -> None:
         summary2 = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
         assert summary2["vocab_cached"] is True
 
-        # Missing data directory is a clean error.
+        # Missing data directory is logged as an error and returns 1.
         bad = io.StringIO()
-        with contextlib.redirect_stderr(bad):
+        with contextlib.redirect_stdout(bad):
             assert train_mod.main(["--data-dir", str(tmp_path / "nope"), "--out-dir", str(out_dir)]) == 1
+        assert "data directory not found" in bad.getvalue(), bad.getvalue()
 
 
 def main() -> None:

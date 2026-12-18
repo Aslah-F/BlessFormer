@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import math
 import os
 import random
@@ -42,6 +43,21 @@ from .tokenizer import SpaceTokenizer
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DATA_DIR = PROJECT_ROOT / "data" / "lichess_clean"
 DEFAULT_MODEL_NAME = "small"
+
+logger = logging.getLogger(__name__)
+
+
+def _configure_logging(level: int = logging.INFO) -> None:
+    """Send this module's logs to the current stdout when running the CLI."""
+    logger.setLevel(level)
+    logger.propagate = False
+    for handler in list(logger.handlers):
+        logger.removeHandler(handler)
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s | %(levelname)s | %(message)s", "%Y-%m-%d %H:%M:%S")
+    )
+    logger.addHandler(handler)
 
 
 def _jsonable_args(args: argparse.Namespace) -> Dict[str, object]:
@@ -289,29 +305,30 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = _build_parser().parse_args(argv)
+    _configure_logging()
 
     if not args.model_name.strip() or any(ch in args.model_name for ch in "/\\"):
-        print("ERROR: --model-name must be a non-empty name without path separators", file=sys.stderr)
+        logger.error("--model-name must be a non-empty name without path separators")
         return 1
     if args.out_dir is None:
         args.out_dir = PROJECT_ROOT / "data" / "checkpoints" / args.model_name
     if args.batch_size < 1 or args.epochs < 1 or args.shuffle_buffer < 1:
-        print("ERROR: --batch-size, --epochs and --shuffle-buffer must be >= 1", file=sys.stderr)
+        logger.error("--batch-size, --epochs and --shuffle-buffer must be >= 1")
         return 1
     if args.max_steps is not None and args.max_steps < 1:
-        print("ERROR: --max-steps must be >= 1", file=sys.stderr)
+        logger.error("--max-steps must be >= 1")
         return 1
     if args.max_games is not None and args.max_games < 1:
-        print("ERROR: --max-games must be >= 1", file=sys.stderr)
+        logger.error("--max-games must be >= 1")
         return 1
     if not 0.0 <= args.val_fraction < 1.0:
-        print("ERROR: --val-fraction must be in [0, 1)", file=sys.stderr)
+        logger.error("--val-fraction must be in [0, 1)")
         return 1
 
     try:
         files = discover_data_files(args.data_dir)
     except FileNotFoundError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+        logger.error("%s", exc)
         return 1
 
     random.seed(args.seed)
@@ -322,7 +339,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.device == "auto":
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     elif args.device == "cuda" and not torch.cuda.is_available():
-        print("ERROR: --device cuda requested but CUDA is not available", file=sys.stderr)
+        logger.error("--device cuda requested but CUDA is not available")
         return 1
     else:
         device = torch.device(args.device)
@@ -332,7 +349,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     # --- data: all cleaned files in data-dir, streamed; one game per block ---
     tokenizer, game_counts, vocab_cached = load_or_build_tokenizer(files, args, args.out_dir)
     if game_counts["train"] < 1:
-        print("ERROR: no training games available", file=sys.stderr)
+        logger.error("no training games available")
         return 1
 
     # --- model: small preset with optional overrides ---
@@ -358,27 +375,40 @@ def main(argv: Optional[List[str]] = None) -> int:
         total_steps = min(total_steps, args.max_steps)
     warmup_steps = int(total_steps * args.warmup_frac)
 
-    print(f"device: {device}")
-    print(f"data dir: {args.data_dir} ({len(files)} file(s))")
-    print(f"model name: {args.model_name}")
-    print(
-        f"games: {game_counts['total']:,} | train: {game_counts['train']:,} | "
-        f"val: {game_counts['val']:,}"
+    logger.info("device: %s", device)
+    logger.info("data dir: %s (%d file(s))", args.data_dir, len(files))
+    logger.info("model name: %s", args.model_name)
+    logger.info(
+        "games: %s | train: %s | val: %s",
+        f"{game_counts['total']:,}",
+        f"{game_counts['train']:,}",
+        f"{game_counts['val']:,}",
     )
-    print(
-        f"tokenizer: whitespace | vocab: {len(tokenizer):,} "
-        f"({'cached' if vocab_cached else 'built'}) (pad={tokenizer.pad_id}, unk={tokenizer.unk_id})"
+    logger.info(
+        "tokenizer: whitespace | vocab: %s (%s) (pad=%d, unk=%d)",
+        f"{len(tokenizer):,}",
+        "cached" if vocab_cached else "built",
+        tokenizer.pad_id,
+        tokenizer.unk_id,
     )
-    print(
-        f"model: d_model={cfg.d_model} layers={cfg.n_layers} heads={cfg.n_heads} "
-        f"d_ff={cfg.d_ff} max_seq_len={cfg.max_seq_len} dropout={cfg.dropout} | "
-        f"params={model.num_parameters():,}"
+    logger.info(
+        "model: d_model=%d layers=%d heads=%d d_ff=%d max_seq_len=%d dropout=%s | params=%s",
+        cfg.d_model,
+        cfg.n_layers,
+        cfg.n_heads,
+        cfg.d_ff,
+        cfg.max_seq_len,
+        cfg.dropout,
+        f"{model.num_parameters():,}",
     )
-    print(
-        f"training: batch_size={args.batch_size} steps/epoch={steps_per_epoch} "
-        f"epochs={args.epochs} total_steps={total_steps}"
+    logger.info(
+        "training: batch_size=%d steps/epoch=%d epochs=%d total_steps=%d",
+        args.batch_size,
+        steps_per_epoch,
+        args.epochs,
+        total_steps,
     )
-    print(f"out_dir: {args.out_dir}")
+    logger.info("out_dir: %s", args.out_dir)
 
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=args.weight_decay
@@ -419,10 +449,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             {"truncated": 0, "skipped": 0},
         )
         last_val_loss, last_val_ppl = evaluate(model, val_batches, device, eval_max_batches)
-        print(
-            f"  val step {global_step} | val_loss {last_val_loss:.4f} | "
-            f"val_ppl {last_val_ppl:.1f}",
-            flush=True,
+        logger.info(
+            "val step %d | val_loss %.4f | val_ppl %.1f",
+            global_step,
+            last_val_loss,
+            last_val_ppl,
         )
         metrics = current_metrics()
         save_checkpoint(
@@ -479,11 +510,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                 elapsed = max(1e-6, time.time() - window_start)
                 avg_loss = window_loss_sum / max(1, window_tokens)
                 tok_per_sec = window_tokens / elapsed
-                print(
-                    f"step {global_step}/{total_steps} | epoch {epoch} | lr {lr:.2e} | "
-                    f"train_loss {avg_loss:.4f} | ppl {math.exp(min(avg_loss, 50.0)):.1f} | "
-                    f"tok/s {tok_per_sec:,.0f}",
-                    flush=True,
+                logger.info(
+                    "step %d/%d | epoch %d | lr %.2e | train_loss %.4f | ppl %.1f | tok/s %s",
+                    global_step,
+                    total_steps,
+                    epoch,
+                    lr,
+                    avg_loss,
+                    math.exp(min(avg_loss, 50.0)),
+                    f"{tok_per_sec:,.0f}",
                 )
                 window_start = time.time()
                 window_loss_sum = 0.0
@@ -505,9 +540,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             {"truncated": 0, "skipped": 0},
         )
         last_val_loss, last_val_ppl = evaluate(model, val_batches, device, eval_max_batches)
-        print(
-            f"final val | val_loss {last_val_loss:.4f} | val_ppl {last_val_ppl:.1f}",
-            flush=True,
+        logger.info(
+            "final val | val_loss %.4f | val_ppl %.1f", last_val_loss, last_val_ppl
         )
         if last_val_loss < best_val_loss:
             best_val_loss = last_val_loss
@@ -552,9 +586,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         f.write("\n")
     tokenizer.save(args.out_dir / "vocab.json")
 
-    print(
-        f"done: {global_step} step(s) in {elapsed_total:.1f}s | model '{args.model_name}' | "
-        f"checkpoints in {args.out_dir}"
+    logger.info(
+        "done: %d step(s) in %.1fs | model '%s' | checkpoints in %s",
+        global_step,
+        elapsed_total,
+        args.model_name,
+        args.out_dir,
     )
     return 0
 

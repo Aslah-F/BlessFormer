@@ -26,6 +26,7 @@ import argparse
 import hashlib
 import io
 import json
+import logging
 import os
 import re
 import sys
@@ -37,6 +38,21 @@ from typing import Dict, Iterable, Iterator, List, Optional, Tuple
 import zstandard
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+logger = logging.getLogger(__name__)
+
+
+def _configure_logging(level: int = logging.INFO) -> None:
+    """Send this script's logs to the current stdout when run as a CLI."""
+    logger.setLevel(level)
+    logger.propagate = False
+    for handler in list(logger.handlers):
+        logger.removeHandler(handler)
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s | %(levelname)s | %(message)s", "%Y-%m-%d %H:%M:%S")
+    )
+    logger.addHandler(handler)
 
 _COMMENT_RE = re.compile(r"\{[^}]*\}", re.DOTALL)
 _SEMICOLON_RE = re.compile(r";[^\n]*")
@@ -283,6 +299,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="re-clean even if a valid manifest entry already exists",
     )
     args = parser.parse_args(argv)
+    _configure_logging()
 
     if args.limit_games is not None and args.limit_games < 1:
         parser.error("--limit-games must be positive")
@@ -294,7 +311,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     archives = _select_archives(in_dir, args.only)
     if not archives:
-        print(f"No source archives found in {in_dir}", file=sys.stderr)
+        logger.error("No source archives found in %s", in_dir)
         return 1
 
     manifest = _load_manifest(manifest_path)
@@ -307,11 +324,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         src_sha = sha256_file(src)
 
         if not args.force and _existing_entry_is_valid(manifest.get(file_id), src_sha, src, dst):
-            print(f"[skip] {file_id} (already cleaned)")
+            logger.info("skip: %s (already cleaned)", file_id)
             skipped += 1
             continue
 
-        print(f"[clean] {file_id} -> {dst.name}", flush=True)
+        logger.info("clean: %s -> %s", file_id, dst.name)
         stats = clean_archive(src, dst, compress=args.compress, limit_games=args.limit_games)
 
         entry: Dict[str, object] = {
@@ -347,11 +364,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             out=stats["output_bytes"] / (1024 * 1024),
             elapsed_seconds=stats["elapsed_seconds"],
         )
-        print(f"        {summary}", flush=True)
+        logger.info("%s", summary)
 
-    print(
-        f"Done: {processed} archive(s) cleaned, {skipped} skipped. "
-        f"Manifest: {manifest_path}"
+    logger.info(
+        "Done: %d archive(s) cleaned, %d skipped. Manifest: %s",
+        processed,
+        skipped,
+        manifest_path,
     )
     return 0
 
