@@ -5,13 +5,15 @@ A decoder-only transformer for chess text, plus Lichess data tooling.
 ## Layout
 
 ```
-blessformer/                # model package
-  config.py     # TransformerConfig (+ small() preset): vocab_size defaults to 8192
-  model.py      # GPT-style decoder-only transformer (causal self-attention, pre-norm blocks)
-training/                   # training package
-  tokenizer.py  # SpaceTokenizer: whitespace-only tokenisation, <pad>/<unk>
-  dataset.py    # one-game-per-block dataset, truncation, padding/collation
-  train.py      # CLI training loop for the small dataset (`py -m training.train`)
+blessformer/
+  __init__.py   # re-exports Transformer and TransformerConfig
+  model/        # model package
+    config.py   # TransformerConfig (+ small() preset): vocab_size defaults to 8192
+    model.py    # GPT-style decoder-only transformer (causal self-attention, pre-norm blocks)
+  training/     # training package
+    tokenizer.py  # SpaceTokenizer: whitespace-only tokenisation, <pad>/<unk>
+    dataset.py    # one-game-per-block dataset, truncation, padding/collation
+    train.py      # CLI training loop for the small dataset (`py -m blessformer.training.train`)
 scripts/
   download_lichess.ps1   # download Lichess PGN archives oldest-first up to a size target
   clean_pgns.py          # strip headers/comments/glyphs -> cleaned PGNs + manifest.json
@@ -91,8 +93,8 @@ Tests: `py tests\test_clean_pgns.py`.
 
 ## Training on the small dataset
 
-`training.train` (run as `py -m training.train`) trains on one cleaned game per line with
-**whitespace-only tokenisation**:
+`blessformer.training.train` (run as `py -m blessformer.training.train`) trains on one
+cleaned game per line with **whitespace-only tokenisation**:
 
 - Default data: the first cleaned archive, `data/lichess_clean/lichess_db_standard_rated_2013-01.clean.pgn`
   (121,332 games); override with `--data`.
@@ -107,9 +109,9 @@ Tests: `py tests\test_clean_pgns.py`.
   from the CLI.
 
 ```
-py -m training.train
+py -m blessformer.training.train
 # quick smoke run:
-py -m training.train --max-steps 5 --batch-size 8 --log-every 1 --eval-every 0 --out-dir data\checkpoints\smoke
+py -m blessformer.training.train --max-steps 5 --batch-size 8 --log-every 1 --eval-every 0 --out-dir data\checkpoints\smoke
 ```
 
 Training uses AdamW, cosine LR with warmup, grad clipping, a seeded 98/2 train/val

@@ -5,8 +5,8 @@ mapped through a vocabulary built from the training split (capped at 8192
 including ``<pad>`` and ``<unk>``), and used as one sequence/block.
 
 Run with:
-    py -m training.train
-    py -m training.train --max-steps 5 --eval-every 0 --out-dir data/checkpoints/smoke
+    py -m blessformer.training.train
+    py -m blessformer.training.train --max-steps 5 --eval-every 0 --out-dir data/checkpoints/smoke
 """
 
 from __future__ import annotations
@@ -25,8 +25,7 @@ from typing import Dict, List, Optional, Tuple
 import torch
 from torch.utils.data import DataLoader
 
-from blessformer.config import TransformerConfig
-from blessformer.model import Transformer
+from ..model import Transformer, TransformerConfig
 
 from .dataset import (
     GameDataset,
@@ -37,7 +36,7 @@ from .dataset import (
 )
 from .tokenizer import SpaceTokenizer
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DATA = (
     PROJECT_ROOT / "data" / "lichess_clean" / "lichess_db_standard_rated_2013-01.clean.pgn"
 )

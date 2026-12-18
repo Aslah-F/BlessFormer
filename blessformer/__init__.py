@@ -1,6 +1,5 @@
 """BlessFormer: a decoder-only transformer for chess text."""
 
-from .config import TransformerConfig
-from .model import Transformer
+from .model import Transformer, TransformerConfig
 
 __all__ = ["Transformer", "TransformerConfig"]

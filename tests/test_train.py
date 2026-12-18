@@ -16,14 +16,14 @@ sys.path.insert(0, str(ROOT))
 import torch  # noqa: E402
 
 from blessformer import Transformer, TransformerConfig  # noqa: E402
-from training import train as train_mod  # noqa: E402
-from training.dataset import (  # noqa: E402
+from blessformer.training import train as train_mod  # noqa: E402
+from blessformer.training.dataset import (  # noqa: E402
     build_game_ids,
     collate_games,
     read_lines,
     split_lines,
 )
-from training.tokenizer import SpaceTokenizer  # noqa: E402
+from blessformer.training.tokenizer import SpaceTokenizer  # noqa: E402
 
 
 def test_tokenizer() -> None:
