@@ -2,6 +2,19 @@
 
 A decoder-only transformer for chess text, plus Lichess data tooling.
 
+## Setup (virtual environment)
+
+The project venv lives in `.venv/` (git-ignored). Recreate it with:
+
+```
+py -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.0.1"
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+Use `.venv\Scripts\python.exe` instead of `py` for all commands below to run inside
+the project venv (Python 3.9; `numpy<2` is pinned for the torch 2.0.1 CPU build).
+
 ## Layout
 
 ```
