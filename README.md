@@ -6,14 +6,18 @@ A decoder-only transformer for chess text, plus Lichess data tooling.
 
 ```
 blessformer/
-  config.py     # TransformerConfig: all hyperparameters, vocab_size defaults to 8192
+  config.py     # TransformerConfig (+ small() preset): vocab_size defaults to 8192
   model.py      # GPT-style decoder-only transformer (causal self-attention, pre-norm blocks)
+  tokenizer.py  # SpaceTokenizer: whitespace-only tokenisation, <pad>/<unk>
+  dataset.py    # one-game-per-block dataset, truncation, padding/collation
+  train.py      # CLI training loop for the small dataset
 scripts/
   download_lichess.ps1   # download Lichess PGN archives oldest-first up to a size target
   clean_pgns.py          # strip headers/comments/glyphs -> cleaned PGNs + manifest.json
 tests/
   smoke_test.py          # shape / loss / causality / generation checks
   test_clean_pgns.py     # cleaner unit + end-to-end tests
+  test_train.py          # tokenizer, dataset and tiny training CLI tests
   fixtures/              # real 2017-04 and 2026-11 Lichess games for future-format tests
 docs/
   lichess_pgn_notes.md   # Lichess PGN format quirks & future-archive notes
@@ -83,3 +87,32 @@ Re-runs skip already-cleaned archives; partial runs (`--limit-games`) are marked
 Lichess PGN quirks (clock comments, wrapped movetext, newer headers, etc.).
 
 Tests: `py tests\test_clean_pgns.py`.
+
+## Training on the small dataset
+
+`blessformer.train` trains on one cleaned game per line with **whitespace-only
+tokenisation**:
+
+- Default data: the first cleaned archive, `data/lichess_clean/lichess_db_standard_rated_2013-01.clean.pgn`
+  (121,332 games); override with `--data`.
+- Each block is **one complete chess game**. Inputs are `tokens[:-1]`, targets are
+  `tokens[1:]`; a batch is right-padded with `<pad>` on inputs and `-100` (ignored by
+  loss) on targets. Games longer than `max_seq_len + 1` tokens are truncated.
+- Vocabulary is built from the training split only: `<pad>`=0, `<unk>`=1, then observed
+  whitespace tokens by frequency, capped at 8192 (`--max-vocab-size`). On the default
+  2013-01 file with a 2% validation split this gives 7,684 tokens.
+- Default model is `TransformerConfig.small`: 4 layers, `d_model=128`, 4 heads,
+  `d_ff=512`, `max_seq_len=512` (~1.84M params); individual fields can be overridden
+  from the CLI.
+
+```
+py -m blessformer.train
+# quick smoke run:
+py -m blessformer.train --max-steps 5 --batch-size 8 --log-every 1 --eval-every 0 --out-dir data\checkpoints\smoke
+```
+
+Training uses AdamW, cosine LR with warmup, grad clipping, a seeded 98/2 train/val
+split, periodic validation and saves `last.pt`, `best.pt`, `vocab.json` and `config.json`
+under `--out-dir` (default `data/checkpoints/small`, git-ignored via `data/`).
+
+Tests: `py tests\test_train.py`.

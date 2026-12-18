@@ -37,3 +37,17 @@ class TransformerConfig:
             )
         if not 0.0 <= self.dropout < 1.0:
             raise ValueError(f"dropout must be in [0, 1), got {self.dropout}")
+
+    @classmethod
+    def small(cls, vocab_size: int = 8192, max_seq_len: int = 512) -> "TransformerConfig":
+        """Small-tier config for the small dataset (~1.9M params at 8192 vocab)."""
+        return cls(
+            vocab_size=vocab_size,
+            max_seq_len=max_seq_len,
+            d_model=128,
+            n_layers=4,
+            n_heads=4,
+            d_ff=512,
+            dropout=0.1,
+            tie_embeddings=True,
+        )
