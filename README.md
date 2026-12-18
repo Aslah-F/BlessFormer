@@ -93,29 +93,39 @@ Tests: `py tests\test_clean_pgns.py`.
 
 ## Training on the small dataset
 
-`blessformer.training.train` (run as `py -m blessformer.training.train`) trains on one
-cleaned game per line with **whitespace-only tokenisation**:
+`blessformer.training.train` (run as `py -m blessformer.training.train`) trains on the
+**complete cleaned corpus** in a data directory (17 files, 7,287,427 games, 2.84 GiB in
+`data/lichess_clean`) streamed file-by-file, with **whitespace-only tokenisation**:
 
-- Default data: the first cleaned archive, `data/lichess_clean/lichess_db_standard_rated_2013-01.clean.pgn`
-  (121,332 games); override with `--data`.
+- `--data-dir` selects the input directory (default `data/lichess_clean`); all
+  `*.clean.pgn` files in it are iterated (sorted by name). The corpus is not loaded into
+  memory: games are streamed one line at a time, with a `--shuffle-buffer` (default
+  50,000 games) for shuffling each epoch.
+- `--model-name` names the model/run (default `small`); checkpoints default to
+  `data/checkpoints/<model-name>/` (override with `--out-dir`) and the name is stored in
+  the checkpoints and `config.json`. Saved files: `last.pt`, `best.pt`, `vocab.json`,
+  `vocab_meta.json`, `config.json`.
 - Each block is **one complete chess game**. Inputs are `tokens[:-1]`, targets are
   `tokens[1:]`; a batch is right-padded with `<pad>` on inputs and `-100` (ignored by
   loss) on targets. Games longer than `max_seq_len + 1` tokens are truncated.
-- Vocabulary is built from the training split only: `<pad>`=0, `<unk>`=1, then observed
-  whitespace tokens by frequency, capped at 8192 (`--max-vocab-size`). On the default
-  2013-01 file with a 2% validation split this gives 7,684 tokens.
+- Vocabulary is built once from the training split of the whole corpus: `<pad>`=0,
+  `<unk>`=1, then observed whitespace tokens by frequency, capped at 8192
+  (`--max-vocab-size`). It is cached in the output directory (`vocab.json` +
+  `vocab_meta.json`) and reused when data/args match; `--rebuild-vocab` forces a rescan.
+- Train/validation split is a deterministic per-game hash (`--val-fraction`, default
+  0.02). Validation uses the same streaming iterator, capped by `--eval-batches`
+  (default 50; 0 = all validation games).
 - Default model is `TransformerConfig.small`: 4 layers, `d_model=128`, 4 heads,
   `d_ff=512`, `max_seq_len=512` (~1.84M params); individual fields can be overridden
   from the CLI.
 
 ```
-py -m blessformer.training.train
+py -m blessformer.training.train --data-dir data/lichess_clean --model-name small-v1
 # quick smoke run:
-py -m blessformer.training.train --max-steps 5 --batch-size 8 --log-every 1 --eval-every 0 --out-dir data\checkpoints\smoke
+py -m blessformer.training.train --data-dir data/lichess_clean --model-name smoke --max-games 200 --max-steps 5 --batch-size 8 --log-every 1 --eval-every 0 --out-dir data\checkpoints\smoke
 ```
 
-Training uses AdamW, cosine LR with warmup, grad clipping, a seeded 98/2 train/val
-split, periodic validation and saves `last.pt`, `best.pt`, `vocab.json` and `config.json`
-under `--out-dir` (default `data/checkpoints/small`, git-ignored via `data/`).
+Training uses AdamW, cosine LR with warmup, grad clipping, periodic validation and
+saves checkpoints under the named model directory (git-ignored via `data/`).
 
 Tests: `py tests\test_train.py`.

@@ -1,12 +1,16 @@
 """Train BlessFormer on the small dataset (one chess game per block).
 
-Tokenisation is simply whitespace: each cleaned game line is split on spaces,
-mapped through a vocabulary built from the training split (capped at 8192
-including ``<pad>`` and ``<unk>``), and used as one sequence/block.
+The small dataset is the complete cleaned corpus in a data directory (by
+default ``data/lichess_clean``): every ``*.clean.pgn`` file is streamed, one
+cleaned game per line, and tokenised simply on whitespace. Each block is one
+complete game. Games are assigned deterministically to train/validation by a
+per-game hash so every streaming pass sees the same split without holding the
+corpus in memory.
 
 Run with:
     py -m blessformer.training.train
-    py -m blessformer.training.train --max-steps 5 --eval-every 0 --out-dir data/checkpoints/smoke
+    py -m blessformer.training.train --data-dir data/lichess_clean --model-name small-v1
+    py -m blessformer.training.train --max-games 200 --max-steps 5 --eval-every 0 --out-dir data/checkpoints/smoke
 """
 
 from __future__ import annotations
@@ -18,29 +22,26 @@ import os
 import random
 import sys
 import time
+from collections import Counter
 from dataclasses import asdict, replace
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
 import torch
-from torch.utils.data import DataLoader
 
 from ..model import Transformer, TransformerConfig
-
 from .dataset import (
-    GameDataset,
-    build_game_ids,
     collate_games,
-    read_lines,
-    split_lines,
+    discover_data_files,
+    encode_line,
+    is_val_game,
+    iter_corpus,
 )
 from .tokenizer import SpaceTokenizer
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_DATA = (
-    PROJECT_ROOT / "data" / "lichess_clean" / "lichess_db_standard_rated_2013-01.clean.pgn"
-)
-DEFAULT_OUT_DIR = PROJECT_ROOT / "data" / "checkpoints" / "small"
+DEFAULT_DATA_DIR = PROJECT_ROOT / "data" / "lichess_clean"
+DEFAULT_MODEL_NAME = "small"
 
 
 def _jsonable_args(args: argparse.Namespace) -> Dict[str, object]:
@@ -63,21 +64,146 @@ def _lr_for_step(
     return lr * (min_lr_frac + (1.0 - min_lr_frac) * coeff)
 
 
+def _corpus_signature(files: Sequence[Path], args: argparse.Namespace) -> Dict[str, object]:
+    return {
+        "files": [
+            {
+                "name": p.name,
+                "size": p.stat().st_size,
+                "mtime_ns": p.stat().st_mtime_ns,
+            }
+            for p in files
+        ],
+        "max_games": args.max_games,
+        "val_fraction": args.val_fraction,
+        "seed": args.seed,
+        "max_vocab_size": args.max_vocab_size,
+    }
+
+
+def load_or_build_tokenizer(
+    files: Sequence[Path], args: argparse.Namespace, out_dir: Path
+) -> Tuple[SpaceTokenizer, Dict[str, int], bool]:
+    """Return ``(tokenizer, game_counts, was_cached)``.
+
+    The vocabulary is built from the training split of the whole corpus and
+    cached in ``out_dir/vocab.json`` (with provenance in ``vocab_meta.json``)
+    so restarts do not have to scan every archive again.
+    """
+    vocab_path = out_dir / "vocab.json"
+    meta_path = out_dir / "vocab_meta.json"
+    signature = _corpus_signature(files, args)
+
+    if not args.rebuild_vocab and vocab_path.exists() and meta_path.exists():
+        try:
+            with open(meta_path, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            if meta.get("signature") == signature:
+                tokenizer = SpaceTokenizer.load(vocab_path)
+                games = meta["games"]
+                counts = {
+                    "total": int(games["total"]),
+                    "train": int(games["train"]),
+                    "val": int(games["val"]),
+                }
+                return tokenizer, counts, True
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+
+    counts: Counter = Counter()
+    games = {"total": 0, "train": 0, "val": 0}
+    for file_idx, line_no, line in iter_corpus(files, args.max_games):
+        games["total"] += 1
+        if is_val_game(file_idx, line_no, args.val_fraction, args.seed):
+            games["val"] += 1
+            continue
+        games["train"] += 1
+        counts.update(SpaceTokenizer.tokenize(line))
+
+    tokenizer = SpaceTokenizer.from_counts(counts, max_vocab_size=args.max_vocab_size)
+    tokenizer.save(vocab_path)
+    with open(meta_path, "w", encoding="utf-8", newline="\n") as f:
+        json.dump({"signature": signature, "games": games}, f, indent=2, sort_keys=True)
+        f.write("\n")
+    return tokenizer, games, False
+
+
+def iter_train_lines(
+    files: Sequence[Path], args: argparse.Namespace, epoch: int
+) -> Iterator[str]:
+    """Stream non-validation game lines in a shuffled order per epoch.
+
+    Uses a shuffle buffer of ``--shuffle-buffer`` games so the whole corpus can
+    be traversed without loading it into memory.
+    """
+    rng = random.Random(args.seed * 1_000_003 + epoch)
+    buffer: List[str] = []
+    buffer_size = max(1, args.shuffle_buffer)
+    for file_idx, line_no, line in iter_corpus(files, args.max_games):
+        if is_val_game(file_idx, line_no, args.val_fraction, args.seed):
+            continue
+        if len(buffer) < buffer_size:
+            buffer.append(line)
+            continue
+        j = rng.randrange(len(buffer))
+        out = buffer[j]
+        buffer[j] = line
+        yield out
+    while buffer:
+        j = rng.randrange(len(buffer))
+        out = buffer[j]
+        buffer[j] = buffer[-1]
+        buffer.pop()
+        yield out
+
+
+def iter_val_lines(files: Sequence[Path], args: argparse.Namespace) -> Iterator[str]:
+    for file_idx, line_no, line in iter_corpus(files, args.max_games):
+        if is_val_game(file_idx, line_no, args.val_fraction, args.seed):
+            yield line
+
+
+def iter_encoded_batches(
+    lines: Iterator[str],
+    tokenizer: SpaceTokenizer,
+    batch_size: int,
+    max_seq_len: int,
+    counters: Dict[str, int],
+) -> Iterator[Tuple[torch.Tensor, torch.Tensor]]:
+    """Tokenise game lines lazily and yield padded ``(inputs, targets)`` batches."""
+    batch: List[List[int]] = []
+    for line in lines:
+        ids, truncated = encode_line(tokenizer, line, max_seq_len)
+        if truncated:
+            counters["truncated"] += 1
+        if ids is None:
+            counters["skipped"] += 1
+            continue
+        batch.append(ids)
+        if len(batch) >= batch_size:
+            yield collate_games(batch, pad_id=tokenizer.pad_id)
+            batch = []
+    if batch:
+        yield collate_games(batch, pad_id=tokenizer.pad_id)
+
+
 @torch.no_grad()
 def evaluate(
     model: Transformer,
-    loader: DataLoader,
+    batches: Iterator[Tuple[torch.Tensor, torch.Tensor]],
     device: torch.device,
     max_batches: Optional[int] = None,
 ) -> Tuple[float, float]:
-    """Return ``(token-weighted mean loss, perplexity)`` over the loader."""
+    """Return ``(token-weighted mean loss, perplexity)`` over the batches."""
     was_training = model.training
     model.eval()
     total_loss_sum = 0.0
     total_tokens = 0
-    for batch_idx, (x, y) in enumerate(loader):
-        if max_batches is not None and batch_idx >= max_batches:
+    seen_batches = 0
+    for x, y in batches:
+        if max_batches is not None and seen_batches >= max_batches:
             break
+        seen_batches += 1
         x = x.to(device)
         y = y.to(device)
         _logits, loss = model(x, y)
@@ -100,6 +226,7 @@ def save_checkpoint(
     args: argparse.Namespace,
 ) -> None:
     payload = {
+        "model_name": args.model_name,
         "model_state": model.state_dict(),
         "optimizer_state": optimizer.state_dict(),
         "config": asdict(model.cfg),
@@ -116,13 +243,24 @@ def save_checkpoint(
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Train BlessFormer on one-game-per-block data with whitespace tokens."
+        description="Train BlessFormer on the full small dataset (one game per block, whitespace tokens)."
     )
-    parser.add_argument("--data", type=Path, default=DEFAULT_DATA, help="cleaned one-game-per-line file")
-    parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="checkpoint output directory")
-    parser.add_argument("--max-games", type=int, default=None, help="only read the first N games (testing)")
+    parser.add_argument(
+        "--data-dir", type=Path, default=DEFAULT_DATA_DIR,
+        help="directory of cleaned *.clean.pgn files (default: data/lichess_clean)",
+    )
+    parser.add_argument(
+        "--model-name", type=str, default=DEFAULT_MODEL_NAME,
+        help="name for this model/run; defaults --out-dir to data/checkpoints/<model-name>",
+    )
+    parser.add_argument(
+        "--out-dir", type=Path, default=None,
+        help="checkpoint output directory (default: data/checkpoints/<model-name>)",
+    )
+    parser.add_argument("--max-games", type=int, default=None, help="only use the first N games (testing)")
     parser.add_argument("--val-fraction", type=float, default=0.02, help="fraction of games held out for validation")
     parser.add_argument("--max-vocab-size", type=int, default=8192, help="vocab cap incl. <pad>/<unk>")
+    parser.add_argument("--rebuild-vocab", action="store_true", help="ignore cached vocab.json and rebuild it")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
 
@@ -135,6 +273,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--d-ff", type=int, default=None, help="override small preset (default 512)")
 
     parser.add_argument("--batch-size", type=int, default=32, help="games per optimizer step")
+    parser.add_argument("--shuffle-buffer", type=int, default=50_000, help="games kept in the streaming shuffle buffer")
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--max-steps", type=int, default=None, help="cap optimizer steps (testing/cost control)")
     parser.add_argument("--lr", type=float, default=3e-4)
@@ -151,14 +290,28 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[List[str]] = None) -> int:
     args = _build_parser().parse_args(argv)
 
-    if not args.data.exists():
-        print(f"ERROR: data file not found: {args.data}", file=sys.stderr)
+    if not args.model_name.strip() or any(ch in args.model_name for ch in "/\\"):
+        print("ERROR: --model-name must be a non-empty name without path separators", file=sys.stderr)
         return 1
-    if args.batch_size < 1 or args.epochs < 1:
-        print("ERROR: --batch-size and --epochs must be >= 1", file=sys.stderr)
+    if args.out_dir is None:
+        args.out_dir = PROJECT_ROOT / "data" / "checkpoints" / args.model_name
+    if args.batch_size < 1 or args.epochs < 1 or args.shuffle_buffer < 1:
+        print("ERROR: --batch-size, --epochs and --shuffle-buffer must be >= 1", file=sys.stderr)
         return 1
     if args.max_steps is not None and args.max_steps < 1:
         print("ERROR: --max-steps must be >= 1", file=sys.stderr)
+        return 1
+    if args.max_games is not None and args.max_games < 1:
+        print("ERROR: --max-games must be >= 1", file=sys.stderr)
+        return 1
+    if not 0.0 <= args.val_fraction < 1.0:
+        print("ERROR: --val-fraction must be in [0, 1)", file=sys.stderr)
+        return 1
+
+    try:
+        files = discover_data_files(args.data_dir)
+    except FileNotFoundError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
     random.seed(args.seed)
@@ -174,28 +327,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     else:
         device = torch.device(args.device)
 
-    # --- data: one line = one game, whitespace tokenisation, per-game blocks ---
-    lines = read_lines(args.data, max_games=args.max_games)
-    if len(lines) < 2 and args.val_fraction > 0:
-        # split_lines handles this, but training needs at least one train game.
-        pass
-    train_lines, val_lines = split_lines(lines, val_fraction=args.val_fraction, seed=args.seed)
-    if not train_lines:
-        print("ERROR: no training games available", file=sys.stderr)
-        return 1
+    args.out_dir.mkdir(parents=True, exist_ok=True)
 
-    tokenizer = SpaceTokenizer.build(
-        (SpaceTokenizer.tokenize(line) for line in train_lines),
-        max_vocab_size=args.max_vocab_size,
-    )
-    train_ids, train_truncated, train_skipped = build_game_ids(
-        tokenizer, train_lines, args.max_seq_len
-    )
-    val_ids, val_truncated, val_skipped = build_game_ids(
-        tokenizer, val_lines, args.max_seq_len
-    )
-    if not train_ids:
-        print("ERROR: no usable training games after tokenisation", file=sys.stderr)
+    # --- data: all cleaned files in data-dir, streamed; one game per block ---
+    tokenizer, game_counts, vocab_cached = load_or_build_tokenizer(files, args, args.out_dir)
+    if game_counts["train"] < 1:
+        print("ERROR: no training games available", file=sys.stderr)
         return 1
 
     # --- model: small preset with optional overrides ---
@@ -215,37 +352,23 @@ def main(argv: Optional[List[str]] = None) -> int:
         cfg = replace(cfg, **overrides)
     model = Transformer(cfg).to(device)
 
-    train_loader = DataLoader(
-        GameDataset(train_ids),
-        batch_size=args.batch_size,
-        shuffle=True,
-        collate_fn=lambda batch: collate_games(batch, pad_id=tokenizer.pad_id),
-        generator=torch.Generator().manual_seed(args.seed),
-    )
-    val_loader: Optional[DataLoader] = None
-    if val_ids:
-        val_loader = DataLoader(
-            GameDataset(val_ids),
-            batch_size=args.batch_size,
-            shuffle=False,
-            collate_fn=lambda batch: collate_games(batch, pad_id=tokenizer.pad_id),
-        )
-
-    steps_per_epoch = len(train_loader)
+    steps_per_epoch = math.ceil(game_counts["train"] / args.batch_size)
     total_steps = steps_per_epoch * args.epochs
     if args.max_steps is not None:
         total_steps = min(total_steps, args.max_steps)
     warmup_steps = int(total_steps * args.warmup_frac)
 
     print(f"device: {device}")
-    print(f"data: {args.data}")
-    print(f"games loaded: {len(lines):,} | train: {len(train_ids):,} | val: {len(val_ids):,}")
-    if train_truncated or val_truncated or train_skipped or val_skipped:
-        print(
-            f"games truncated: {train_truncated + val_truncated:,} | "
-            f"games skipped (<2 tokens): {train_skipped + val_skipped:,}"
-        )
-    print(f"tokenizer: whitespace | vocab: {len(tokenizer):,} (pad={tokenizer.pad_id}, unk={tokenizer.unk_id})")
+    print(f"data dir: {args.data_dir} ({len(files)} file(s))")
+    print(f"model name: {args.model_name}")
+    print(
+        f"games: {game_counts['total']:,} | train: {game_counts['train']:,} | "
+        f"val: {game_counts['val']:,}"
+    )
+    print(
+        f"tokenizer: whitespace | vocab: {len(tokenizer):,} "
+        f"({'cached' if vocab_cached else 'built'}) (pad={tokenizer.pad_id}, unk={tokenizer.unk_id})"
+    )
     print(
         f"model: d_model={cfg.d_model} layers={cfg.n_layers} heads={cfg.n_heads} "
         f"d_ff={cfg.d_ff} max_seq_len={cfg.max_seq_len} dropout={cfg.dropout} | "
@@ -257,17 +380,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     print(f"out_dir: {args.out_dir}")
 
-    args.out_dir.mkdir(parents=True, exist_ok=True)
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=args.weight_decay
     )
 
     eval_max_batches = args.eval_batches if args.eval_batches and args.eval_batches > 0 else None
+    has_val = game_counts["val"] > 0 and args.val_fraction > 0
     best_val_loss = float("inf")
     last_val_loss: Optional[float] = None
     last_val_ppl: Optional[float] = None
     last_train_loss: Optional[float] = None
     train_tokens_seen = 0
+    total_truncated = 0
+    total_skipped = 0
     global_step = 0
     epoch = 0
     t_start = time.time()
@@ -286,9 +411,42 @@ def main(argv: Optional[List[str]] = None) -> int:
             "tokens_seen": train_tokens_seen,
         }
 
+    def run_validation() -> None:
+        nonlocal best_val_loss, last_val_loss, last_val_ppl
+        val_lines = iter_val_lines(files, args)
+        val_batches = iter_encoded_batches(
+            val_lines, tokenizer, args.batch_size, args.max_seq_len,
+            {"truncated": 0, "skipped": 0},
+        )
+        last_val_loss, last_val_ppl = evaluate(model, val_batches, device, eval_max_batches)
+        print(
+            f"  val step {global_step} | val_loss {last_val_loss:.4f} | "
+            f"val_ppl {last_val_ppl:.1f}",
+            flush=True,
+        )
+        metrics = current_metrics()
+        save_checkpoint(
+            args.out_dir / "last.pt", model, optimizer, tokenizer,
+            global_step, epoch, metrics, args,
+        )
+        if last_val_loss < best_val_loss:
+            best_val_loss = last_val_loss
+            metrics = current_metrics()
+            save_checkpoint(
+                args.out_dir / "best.pt", model, optimizer, tokenizer,
+                global_step, epoch, metrics, args,
+            )
+
     model.train()
     for epoch in range(1, args.epochs + 1):
-        for x, y in train_loader:
+        if global_step >= total_steps:
+            break
+        counters = {"truncated": 0, "skipped": 0}
+        line_iter = iter_train_lines(files, args, epoch)
+        batch_iter = iter_encoded_batches(
+            line_iter, tokenizer, args.batch_size, args.max_seq_len, counters
+        )
+        for x, y in batch_iter:
             if global_step >= total_steps:
                 break
             x = x.to(device)
@@ -331,38 +489,22 @@ def main(argv: Optional[List[str]] = None) -> int:
                 window_loss_sum = 0.0
                 window_tokens = 0
 
-            if (
-                val_loader is not None
-                and args.eval_every > 0
-                and global_step % args.eval_every == 0
-            ):
-                last_val_loss, last_val_ppl = evaluate(
-                    model, val_loader, device, eval_max_batches
-                )
-                print(
-                    f"  val step {global_step} | val_loss {last_val_loss:.4f} | "
-                    f"val_ppl {last_val_ppl:.1f}",
-                    flush=True,
-                )
-                metrics = current_metrics()
-                save_checkpoint(
-                    args.out_dir / "last.pt", model, optimizer, tokenizer,
-                    global_step, epoch, metrics, args,
-                )
-                if last_val_loss < best_val_loss:
-                    best_val_loss = last_val_loss
-                    metrics = current_metrics()
-                    save_checkpoint(
-                        args.out_dir / "best.pt", model, optimizer, tokenizer,
-                        global_step, epoch, metrics, args,
-                    )
+            if has_val and args.eval_every > 0 and global_step % args.eval_every == 0:
+                run_validation()
 
+        total_truncated += counters["truncated"]
+        total_skipped += counters["skipped"]
         if global_step >= total_steps:
             break
 
     # Final validation and checkpoints.
-    if val_loader is not None:
-        last_val_loss, last_val_ppl = evaluate(model, val_loader, device, eval_max_batches)
+    if has_val:
+        val_lines = iter_val_lines(files, args)
+        val_batches = iter_encoded_batches(
+            val_lines, tokenizer, args.batch_size, args.max_seq_len,
+            {"truncated": 0, "skipped": 0},
+        )
+        last_val_loss, last_val_ppl = evaluate(model, val_batches, device, eval_max_batches)
         print(
             f"final val | val_loss {last_val_loss:.4f} | val_ppl {last_val_ppl:.1f}",
             flush=True,
@@ -382,15 +524,19 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     elapsed_total = round(time.time() - t_start, 2)
     summary = {
+        "model_name": args.model_name,
+        "data_dir": str(args.data_dir),
+        "files": [p.name for p in files],
+        "vocab_cached": vocab_cached,
         "model_config": asdict(cfg),
         "training_args": _jsonable_args(args),
         "tokenizer": {"type": "space", "vocab_size": len(tokenizer)},
         "games": {
-            "loaded": len(lines),
-            "train": len(train_ids),
-            "val": len(val_ids),
-            "truncated": train_truncated + val_truncated,
-            "skipped": train_skipped + val_skipped,
+            "loaded": game_counts["total"],
+            "train": game_counts["train"],
+            "val": game_counts["val"],
+            "truncated": total_truncated,
+            "skipped": total_skipped,
         },
         "steps": global_step,
         "total_steps": total_steps,
@@ -407,7 +553,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     tokenizer.save(args.out_dir / "vocab.json")
 
     print(
-        f"done: {global_step} step(s) in {elapsed_total:.1f}s | checkpoints in {args.out_dir}"
+        f"done: {global_step} step(s) in {elapsed_total:.1f}s | model '{args.model_name}' | "
+        f"checkpoints in {args.out_dir}"
     )
     return 0
 

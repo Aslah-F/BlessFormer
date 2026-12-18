@@ -1,92 +1,109 @@
-"""Dataset utilities: one game per block, whitespace tokenisation, right-padding."""
+"""Dataset utilities: one game per block, whitespace tokenisation, right-padding.
+
+Cleaned archives are plain-text files with one game per line. For the full
+small dataset (millions of games across many files) the corpus is streamed
+file-by-file instead of being loaded into memory.
+"""
 
 from __future__ import annotations
 
-import random
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Iterator, List, Optional, Sequence, Tuple
 
 import torch
-from torch.utils.data import Dataset
 
 from .tokenizer import SpaceTokenizer
 
-
-def read_lines(path: Path, max_games: Optional[int] = None) -> List[str]:
-    """Read non-empty lines (one cleaned game per line)."""
-    lines: List[str] = []
-    with open(path, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            lines.append(line)
-            if max_games is not None and len(lines) >= max_games:
-                break
-    return lines
+_MASK64 = (1 << 64) - 1
 
 
-def split_lines(
-    lines: Sequence[str], val_fraction: float = 0.02, seed: int = 42
-) -> Tuple[List[str], List[str]]:
-    """Deterministically split lines into train / validation lists."""
-    if not 0.0 <= val_fraction < 1.0:
-        raise ValueError(f"val_fraction must be in [0, 1), got {val_fraction}")
-    indices = list(range(len(lines)))
-    random.Random(seed).shuffle(indices)
-    if val_fraction == 0.0 or len(lines) < 2:
-        n_val = 0
-    else:
-        n_val = max(1, int(round(len(lines) * val_fraction)))
-        n_val = min(n_val, len(lines) - 1)
-    val_set = set(indices[:n_val])
-    train = [lines[i] for i in range(len(lines)) if i not in val_set]
-    val = [lines[i] for i in range(len(lines)) if i in val_set]
-    return train, val
+def discover_data_files(data_dir: Path) -> List[Path]:
+    """Find cleaned game files in ``data_dir`` (``*.clean.pgn``, else ``*.pgn``)."""
+    if not data_dir.is_dir():
+        raise FileNotFoundError(f"data directory not found: {data_dir}")
+    files = sorted(p for p in data_dir.glob("*.clean.pgn") if p.is_file())
+    if not files:
+        files = sorted(p for p in data_dir.glob("*.pgn") if p.is_file())
+    if not files:
+        raise FileNotFoundError(
+            f"no .clean.pgn (or .pgn) files found in {data_dir}"
+        )
+    return files
 
 
-def build_game_ids(
-    tokenizer: SpaceTokenizer,
-    lines: Sequence[str],
-    max_seq_len: int,
-) -> Tuple[List[List[int]], int, int]:
-    """Encode lines into token-id games.
+def iter_corpus(
+    files: Sequence[Path], max_games: Optional[int] = None
+) -> Iterator[Tuple[int, int, str]]:
+    """Stream ``(file_index, line_index, line)`` over all non-empty game lines.
 
-    Returns ``(games, truncated, skipped)``. A game longer than
-    ``max_seq_len + 1`` tokens is truncated so that its input block still fits
-    the model's context; games with fewer than 2 tokens are skipped.
+    Files are read in the order given; ``line_index`` counts non-empty lines
+    within each file and ``max_games`` caps the total yielded across files.
     """
+    yielded = 0
+    for file_idx, path in enumerate(files):
+        line_no = 0
+        with open(path, "r", encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line:
+                    continue
+                if max_games is not None and yielded >= max_games:
+                    return
+                yield file_idx, line_no, line
+                line_no += 1
+                yielded += 1
+
+
+def _mix64(x: int) -> int:
+    x &= _MASK64
+    x ^= x >> 30
+    x = (x * 0xBF58476D1CE4E5B9) & _MASK64
+    x ^= x >> 27
+    x = (x * 0x94D049BB133111EB) & _MASK64
+    x ^= x >> 31
+    return x
+
+
+def is_val_game(
+    file_idx: int, line_idx: int, val_fraction: float, seed: int = 42
+) -> bool:
+    """Deterministic pseudo-random train/validation assignment per game.
+
+    Uses a hash of ``(file_idx, line_idx, seed)`` so streaming passes (vocab
+    counting, every training epoch, evaluation) agree on the split without
+    storing an index. Roughly ``val_fraction`` of games are validation games.
+    """
+    if val_fraction <= 0.0:
+        return False
+    if val_fraction >= 1.0:
+        return True
+    key = (
+        (file_idx + 1) * 0x9E3779B97F4A7C15
+        + (line_idx + 1)
+        + (seed & _MASK64) * 0xD1B54A32D192ED03
+    ) & _MASK64
+    threshold = int(val_fraction * 1_000_000)
+    return (_mix64(key) % 1_000_000) < threshold
+
+
+def encode_line(
+    tokenizer: SpaceTokenizer, line: str, max_seq_len: int
+) -> Tuple[Optional[List[int]], bool]:
+    """Encode one game line into token ids.
+
+    Returns ``(ids, truncated)``; ``ids`` is ``None`` for a game with fewer
+    than 2 tokens (cannot form an input/target pair). Games longer than
+    ``max_seq_len + 1`` tokens are truncated so the input block fits context.
+    """
+    ids = tokenizer.encode(SpaceTokenizer.tokenize(line))
+    truncated = False
     limit = max_seq_len + 1
-    games: List[List[int]] = []
-    truncated = 0
-    skipped = 0
-    for line in lines:
-        ids = tokenizer.encode(SpaceTokenizer.tokenize(line))
-        if len(ids) > limit:
-            ids = ids[:limit]
-            truncated += 1
-        if len(ids) < 2:
-            skipped += 1
-            continue
-        games.append(ids)
-    return games, truncated, skipped
-
-
-class GameDataset(Dataset):
-    """Each item is the token-id sequence of one complete chess game.
-
-    ``collate_games`` turns a batch into shifted next-token pairs:
-    inputs are ``ids[:-1]`` and targets are ``ids[1:]``.
-    """
-
-    def __init__(self, games: Sequence[Sequence[int]]) -> None:
-        self.games: List[List[int]] = [list(ids) for ids in games]
-
-    def __len__(self) -> int:
-        return len(self.games)
-
-    def __getitem__(self, index: int) -> List[int]:
-        return self.games[index]
+    if len(ids) > limit:
+        ids = ids[:limit]
+        truncated = True
+    if len(ids) < 2:
+        return None, truncated
+    return ids, truncated
 
 
 def collate_games(
@@ -97,7 +114,8 @@ def collate_games(
     """Pad a batch of games to the longest game in the batch.
 
     Right-pads inputs with ``pad_id`` and targets with ``ignore_index`` so
-    padding never contributes to the loss. Each row is one game/block.
+    padding never contributes to the loss. Each row is one game/block; inputs
+    are ``ids[:-1]`` and targets are ``ids[1:]``.
     """
     if not batch:
         raise ValueError("cannot collate an empty batch")

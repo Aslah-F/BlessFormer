@@ -37,12 +37,12 @@ class SpaceTokenizer:
         return text.split()
 
     @classmethod
-    def build(
+    def from_counts(
         cls,
-        tokenized_games: Iterable[Sequence[str]],
+        counts: Counter,
         max_vocab_size: Optional[int] = 8192,
     ) -> "SpaceTokenizer":
-        """Build a vocabulary from already-tokenised games.
+        """Build a vocabulary from token counts.
 
         If ``max_vocab_size`` is given, the vocabulary (including the two
         special tokens) is capped, keeping the most frequent tokens; anything
@@ -50,10 +50,6 @@ class SpaceTokenizer:
         """
         if max_vocab_size is not None and max_vocab_size < 2:
             raise ValueError(f"max_vocab_size must be >= 2, got {max_vocab_size}")
-        counts: Counter = Counter()
-        for tokens in tokenized_games:
-            counts.update(tokens)
-
         vocab: List[str] = [PAD_TOKEN, UNK_TOKEN]
         for token, _count in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
             if token in (PAD_TOKEN, UNK_TOKEN):
@@ -62,6 +58,18 @@ class SpaceTokenizer:
                 break
             vocab.append(token)
         return cls(vocab)
+
+    @classmethod
+    def build(
+        cls,
+        tokenized_games: Iterable[Sequence[str]],
+        max_vocab_size: Optional[int] = 8192,
+    ) -> "SpaceTokenizer":
+        """Build a vocabulary from already-tokenised games."""
+        counts: Counter = Counter()
+        for tokens in tokenized_games:
+            counts.update(tokens)
+        return cls.from_counts(counts, max_vocab_size=max_vocab_size)
 
     def encode(self, tokens: Sequence[str]) -> List[int]:
         return [self.token_to_id.get(tok, self.unk_id) for tok in tokens]
